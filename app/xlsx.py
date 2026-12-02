@@ -1,7 +1,7 @@
 """Минимальный писатель .xlsx на стандартной библиотеке: листы, ячейки, фиксированный набор стилей.
 
-Строки пишутся как inlineStr (без sharedStrings), формулы — без кешированного значения:
-Excel пересчитывает их при открытии (fullCalcOnLoad)."""
+Строки пишутся как inlineStr (без sharedStrings), у формул может быть кешированное значение.
+Excel пересчитывает их при открытии (fullCalcOnLoad). Поддерживается радар компетенций."""
 import io
 import re
 import zipfile
@@ -79,6 +79,15 @@ class Cell:
     value: str | float | int | None = None
     style: str = "text"
     formula: str | None = None
+    cached: str | float | int | None = None
+
+
+@dataclass
+class RadarChart:
+    """Радар по компактной таблице: категории в B, заголовки в строке 3."""
+    last_row: int
+    series_cols: list[int]
+    anchor_row: int
 
 
 @dataclass
@@ -88,6 +97,7 @@ class Sheet:
     cells: dict[tuple[int, int], Cell]
     col_widths: dict[int, float] = field(default_factory=dict)
     row_heights: dict[int, float] = field(default_factory=dict)
+    chart: RadarChart | None = None
 
 
 def col_letter(n: int) -> str:
@@ -118,7 +128,14 @@ def _cell_xml(row: int, col: int, cell: Cell) -> str:
         raise ValueError(f"Неизвестный стиль ячейки: {cell.style}")
     head = f'<c r="{col_letter(col)}{row}" s="{STYLE_IDS[cell.style]}"'
     if cell.formula is not None:
-        return f'{head}><f>{_text(cell.formula)}</f></c>'
+        cached = ""
+        if cell.cached is not None:
+            if isinstance(cell.cached, str):
+                head += ' t="str"'
+                cached = f'<v>{_text(cell.cached)}</v>'
+            else:
+                cached = f'<v>{_num(cell.cached)}</v>'
+        return f'{head}><f>{_text(cell.formula)}</f>{cached}</c>'
     if cell.value is None:
         return f'{head}/>'
     if isinstance(cell.value, str):
@@ -144,8 +161,89 @@ def _sheet_xml(sheet: Sheet) -> str:
         attrs = f' ht="{_num(height)}" customHeight="1"' if height is not None else ""
         parts.append(f'<row r="{row}"{attrs}>'
                      + "".join(_cell_xml(row, col, cell) for col, cell in sorted(rows[row].items())) + "</row>")
-    parts.append("</sheetData></worksheet>")
+    parts.append("</sheetData>")
+    if sheet.chart:
+        parts.append('<drawing r:id="rId1"/>')
+    parts.append("</worksheet>")
     return "".join(parts)
+
+
+def _chart_xml(sheet):
+    chart = sheet.chart
+    chart_ns = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+    drawing_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    sheet_ref = "'" + sheet.name.replace("'", "''") + "'!"
+    count = chart.last_row - 3
+    categories = ''.join(f'<c:pt idx="{i}"><c:v>{_text(sheet.cells[(r, 2)].value)}</c:v></c:pt>'
+                         for i, r in enumerate(range(4, chart.last_row + 1)))
+    series = []
+    colors = ("3A4185", "80B1D3", "FDB462", "B3DE69", "BC80BD", "FB8072", "8DD3C7", "BEBADA")
+    for i, col in enumerate(chart.series_cols):
+        letter = col_letter(col)
+        title = _text(sheet.cells[(3, col)].value)
+        points = []
+        for idx, row in enumerate(range(4, chart.last_row + 1)):
+            cell = sheet.cells[(row, col)]
+            value = cell.cached if cell.formula else cell.value
+            if isinstance(value, (int, float)):
+                points.append(f'<c:pt idx="{idx}"><c:v>{_num(value)}</c:v></c:pt>')
+        average = i == len(chart.series_cols) - 1
+        color = "2F9A97" if average else colors[i % len(colors)]
+        series.append(
+            f'<c:ser><c:idx val="{i}"/><c:order val="{i}"/>'
+            f'<c:tx><c:strRef><c:f>{_text(sheet_ref)}${letter}$3</c:f>'
+            f'<c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{title}</c:v></c:pt></c:strCache>'
+            '</c:strRef></c:tx>'
+            f'<c:spPr><a:ln w="{28575 if average else 15875}"><a:solidFill><a:srgbClr val="{color}"/>'
+            '</a:solidFill></a:ln></c:spPr><c:marker><c:symbol val="none"/></c:marker>'
+            f'<c:cat><c:strRef><c:f>{_text(sheet_ref)}$B$4:$B${chart.last_row}</c:f>'
+            f'<c:strCache><c:ptCount val="{count}"/>{categories}</c:strCache></c:strRef></c:cat>'
+            f'<c:val><c:numRef><c:f>{_text(sheet_ref)}${letter}$4:${letter}${chart.last_row}</c:f>'
+            f'<c:numCache><c:formatCode>0.0</c:formatCode><c:ptCount val="{count}"/>'
+            + ''.join(points) + '</c:numCache></c:numRef></c:val></c:ser>')
+    return (XML_HEAD + f'<c:chartSpace xmlns:c="{chart_ns}" xmlns:a="{drawing_ns}">'
+            '<c:lang val="ru-RU"/><c:chart><c:autoTitleDeleted val="1"/><c:plotArea>'
+            '<c:layout><c:manualLayout><c:layoutTarget val="inner"/><c:xMode val="edge"/>'
+            '<c:yMode val="edge"/><c:wMode val="factor"/><c:hMode val="factor"/>'
+            '<c:x val="0.20"/><c:y val="0.10"/><c:w val="0.60"/><c:h val="0.66"/>'
+            '</c:manualLayout></c:layout>'
+            '<c:radarChart><c:radarStyle val="marker"/><c:varyColors val="0"/>'
+            + ''.join(series) + '<c:axId val="1"/><c:axId val="2"/></c:radarChart>'
+            '<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="minMax"/></c:scaling>'
+            '<c:delete val="0"/><c:axPos val="b"/><c:majorTickMark val="none"/>'
+            '<c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="2"/>'
+            '<c:crosses val="autoZero"/><c:lblOffset val="100"/></c:catAx>'
+            '<c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/>'
+            '<c:max val="5"/><c:min val="0"/></c:scaling><c:delete val="0"/><c:axPos val="l"/>'
+            '<c:majorGridlines><c:spPr><a:ln w="9525"><a:solidFill><a:srgbClr val="D9DBE6"/>'
+            '</a:solidFill></a:ln></c:spPr></c:majorGridlines>'
+            '<c:numFmt formatCode="0.0" sourceLinked="0"/><c:majorTickMark val="none"/>'
+            '<c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/>'
+            '<c:crossAx val="1"/><c:crosses val="autoZero"/><c:majorUnit val="1"/></c:valAx>'
+            '</c:plotArea><c:legend><c:legendPos val="b"/><c:layout><c:manualLayout>'
+            '<c:xMode val="edge"/><c:yMode val="edge"/><c:wMode val="factor"/><c:hMode val="factor"/>'
+            '<c:x val="0.05"/><c:y val="0.81"/><c:w val="0.90"/><c:h val="0.17"/>'
+            '</c:manualLayout></c:layout></c:legend>'
+            '<c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart></c:chartSpace>')
+
+
+def _drawing_xml(index, anchor_row):
+    return (XML_HEAD + '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<xdr:oneCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff>'
+            f'<xdr:row>{anchor_row - 1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>'
+            '<xdr:ext cx="10000000" cy="6500000"/><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr>'
+            f'<xdr:cNvPr id="{index}" name="Профиль компетенций"/><xdr:cNvGraphicFramePr/>'
+            '</xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
+            '</xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+            f'<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="{REL_NS}" '
+            'r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/>'
+            '</xdr:oneCellAnchor></xdr:wsDr>')
+
+
+def _relationship(kind, target):
+    return (XML_HEAD + f'<Relationships xmlns="{PKG_REL_NS}"><Relationship Id="rId1" '
+            f'Type="{REL_NS}/{kind}" Target="{target}"/></Relationships>')
 
 
 def write_workbook(sheets: list[Sheet]) -> bytes:
@@ -164,6 +262,12 @@ def write_workbook(sheets: list[Sheet]) -> bytes:
                   for i in range(1, n + 1))
         + '<Override PartName="/xl/styles.xml" '
         'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>')
+    chart_types = ''.join(
+        f'<Override PartName="/xl/{kind}{i}.xml" ContentType="{mime}"/>'
+        for i, s in enumerate(sheets, 1) if s.chart
+        for kind, mime in (("charts/chart", "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"),
+                           ("drawings/drawing", "application/vnd.openxmlformats-officedocument.drawing+xml")))
+    content_types = content_types.replace('</Types>', chart_types + '</Types>')
     root_rels = (
         XML_HEAD + f'<Relationships xmlns="{PKG_REL_NS}">'
         f'<Relationship Id="rId1" Type="{REL_NS}/officeDocument" Target="xl/workbook.xml"/></Relationships>')
@@ -186,4 +290,11 @@ def write_workbook(sheets: list[Sheet]) -> bytes:
         z.writestr("xl/styles.xml", STYLES_XML)
         for i, sheet in enumerate(sheets, 1):
             z.writestr(f"xl/worksheets/sheet{i}.xml", _sheet_xml(sheet))
+            if sheet.chart:
+                z.writestr(f"xl/charts/chart{i}.xml", _chart_xml(sheet))
+                z.writestr(f"xl/drawings/drawing{i}.xml", _drawing_xml(i, sheet.chart.anchor_row))
+                z.writestr(f"xl/worksheets/_rels/sheet{i}.xml.rels",
+                           _relationship("drawing", f"../drawings/drawing{i}.xml"))
+                z.writestr(f"xl/drawings/_rels/drawing{i}.xml.rels",
+                           _relationship("chart", f"../charts/chart{i}.xml"))
     return buf.getvalue()

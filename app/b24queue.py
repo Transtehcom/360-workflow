@@ -7,13 +7,84 @@ import json
 import threading
 import time
 import traceback
+import uuid
 
 from .bitrix24 import B24Error
-from .common import db_lock, now, today
+from .common import NotFound, db_lock, now, today
 
 OPS = ("create", "deadline", "comment", "complete", "renew")
 MAX_ATTEMPTS = 24  # после стольких неудачных попыток операция больше не повторяется
 PERIOD = 3600  # секунд: раз в столько фоновый поток проверяет напоминания и проходит по очереди
+
+
+def enqueue_project(con, assessment_id, subject_fio):
+    """Записывает проект вместе с оценкой, включая метку для поиска после обрыва связи."""
+    suffix = f" (оценка №{assessment_id})"
+    name = ("Оценка 360°: " + subject_fio)[:255 - len(suffix)] + suffix
+    marker = f"Проект оценки 360° · {uuid.uuid4().hex}"
+    con.execute("INSERT INTO b24_projects (assessment_id, name, marker) VALUES (?,?,?)",
+                (assessment_id, name, marker))
+
+
+def project_status(con, assessment_id):
+    row = con.execute("SELECT project_id, last_error FROM b24_projects WHERE assessment_id=?",
+                      (assessment_id,)).fetchone()
+    return {"id": row["project_id"], "error": row["last_error"]} if row else None
+
+
+def retry_project(con, assessment_id):
+    with db_lock():
+        updated = con.execute(
+            "UPDATE b24_projects SET attempts=0, last_error=NULL WHERE assessment_id=? AND project_id IS NULL "
+            "AND EXISTS (SELECT 1 FROM assessments WHERE id=? AND status='active')",
+            (assessment_id, assessment_id)).rowcount
+        con.commit()
+        if not updated:
+            raise NotFound("Ожидающий проект Битрикс24 не найден")
+
+
+def _error_text(error):
+    # Чужие исключения могут содержать URL вебхука.
+    return str(error)[:300] if isinstance(error, B24Error) else f"внутренняя ошибка: {type(error).__name__}"
+
+
+def _process_projects(con, tasks, lock, log):
+    with lock:
+        pending = con.execute(
+            "SELECT p.* FROM b24_projects p JOIN assessments a ON a.id=p.assessment_id "
+            "WHERE (a.status='active' OR p.creation_started=1) AND p.project_id IS NULL "
+            "AND p.attempts < ? ORDER BY p.assessment_id",
+            (MAX_ATTEMPTS,)).fetchall()
+    for project in pending:
+        assessment_id = project["assessment_id"]
+        try:
+            project_id = tasks.find_project(project["name"], project["marker"])
+            if project_id is None:
+                with lock:
+                    active = con.execute("SELECT 1 FROM assessments WHERE id=? AND status='active'",
+                                         (assessment_id,)).fetchone()
+                    if not active:
+                        # После закрытия оценки ищем только проект, который мог успеть создаться.
+                        con.execute("UPDATE b24_projects SET attempts=? WHERE assessment_id=?",
+                                    (MAX_ATTEMPTS, assessment_id))
+                        con.commit()
+                        continue
+                    con.execute("UPDATE b24_projects SET creation_started=1 WHERE assessment_id=?",
+                                (assessment_id,))
+                    con.commit()
+                project_id = tasks.add_project(project["name"], project["marker"])
+            with lock:
+                con.execute("UPDATE b24_projects SET project_id=?, last_error=NULL WHERE assessment_id=?",
+                            (project_id, assessment_id))
+                con.commit()
+        except Exception as exc:
+            error = _error_text(exc)
+            with lock:
+                con.rollback()
+                con.execute("UPDATE b24_projects SET attempts=attempts+1, last_error=? WHERE assessment_id=?",
+                            (error, assessment_id))
+                con.commit()
+            log(f"Битрикс24: проект оценки №{assessment_id} — {error}")
 
 
 def enqueue(con, assignment_id, op, payload=None):
@@ -103,20 +174,25 @@ def _finish(con, op_id):
 def _create(con, tasks, public_url, lock, op):
     """Ставит задачу анкеты. Ответственный, оцениваемый и срок — из базы на момент выполнения.
     Если найденную или поставленную задачу некому закрыть (анкету убрали или уже отправили), возвращает
-    операцию её закрытия, иначе None."""
+    операцию её закрытия. False — задача ждёт проект, None — работа завершена."""
     aid = op["assignment_id"]
     with lock:
         g = con.execute(
             "SELECT g.b24_task_id, g.status, a.status AS assessment_status, u.b24_user_id, s.fio AS subject_fio, "
-            "a.deadline FROM assignments g JOIN users u ON u.id = g.user_id "
-            "JOIN assessments a ON a.id = g.assessment_id JOIN users s ON s.id = a.subject_id WHERE g.id=?",
+            "a.deadline, p.assessment_id AS project_assessment_id, p.project_id "
+            "FROM assignments g JOIN users u ON u.id = g.user_id "
+            "JOIN assessments a ON a.id = g.assessment_id JOIN users s ON s.id = a.subject_id "
+            "LEFT JOIN b24_projects p ON p.assessment_id=a.id WHERE g.id=?",
             (aid,)).fetchone()
         skip = (not g or g["b24_task_id"] is not None or g["b24_user_id"] is None
                 or g["status"] != "draft" or g["assessment_status"] != "active")
+        waiting_for_project = g is not None and g["project_assessment_id"] is not None and g["project_id"] is None
+        if waiting_for_project and not skip:
+            return False
         # анкету отправили или оценку закрыли после неудачной попытки: задача могла поставиться с потерянным
         # ответом. Новую не ставим, но ищем — найденную надо закрыть
         adopt = (skip and g is not None and g["b24_task_id"] is None and g["b24_user_id"] is not None
-                 and op["attempts"] > 0)
+                 and op["attempts"] > 0 and not waiting_for_project)
         if skip and not adopt:
             # анкету убрали, задача уже есть, связь с Битрикс24 сняли, анкету отправили или оценку закрыли —
             # ставить нечего. Отправка и закрытие без задачи не ставят complete в очередь: поставленную сейчас
@@ -126,7 +202,7 @@ def _create(con, tasks, public_url, lock, op):
             return None
     title = task_title(g["subject_fio"], aid)
     # задача могла поставиться, а ответ — потеряться: сначала ищем её, чтобы не завести вторую
-    task_id = tasks.find_task(g["b24_user_id"], title, op["created_at"])
+    task_id = tasks.find_task(g["b24_user_id"], title, op["created_at"], g["project_id"])
     if task_id is None:
         if adopt:
             with lock:
@@ -134,7 +210,8 @@ def _create(con, tasks, public_url, lock, op):
                 con.commit()
             return None
         task_id = tasks.add_task(g["b24_user_id"], title,
-                                 task_description(g["subject_fio"], g["deadline"], public_url), g["deadline"])
+                                 task_description(g["subject_fio"], g["deadline"], public_url), g["deadline"],
+                                 g["project_id"])
     with lock:
         # ID задачи и выполнение create — одной транзакцией: на это опирается has_task
         stored = con.execute("UPDATE assignments SET b24_task_id=? WHERE id=?", (task_id, aid)).rowcount
@@ -185,6 +262,7 @@ def _task_op(con, tasks, lock, op):
 def process(con, tasks, public_url, lock, log=print):
     """Проход по очереди. По каждой анкете операции идут строго по порядку: не выполнилась одна —
     следующие ждут. Сбой Битрикс24 — попытка засчитывается, операция остаётся в очереди."""
+    _process_projects(con, tasks, lock, log)
     with lock:
         ops = con.execute("SELECT * FROM b24_ops WHERE done_at IS NULL AND attempts < ? ORDER BY id",
                           (MAX_ATTEMPTS,)).fetchall()
@@ -195,6 +273,9 @@ def process(con, tasks, public_url, lock, log=print):
         try:
             if op["op"] == "create":
                 follow_up = _create(con, tasks, public_url, lock, op)
+                if follow_up is False:
+                    stalled.add(op["assignment_id"])
+                    return
             else:
                 follow_up = None
                 if not _task_op(con, tasks, lock, op):
@@ -203,7 +284,7 @@ def process(con, tasks, public_url, lock, log=print):
         except Exception as e:
             # чужая ошибка (не B24Error) — тоже попытка: иначе операция заслонила бы очередь навсегда.
             # Её текст может содержать адрес вебхука, поэтому пишется только тип
-            error = str(e)[:300] if isinstance(e, B24Error) else f"внутренняя ошибка: {type(e).__name__}"
+            error = _error_text(e)
             with lock:
                 con.rollback()
                 con.execute("UPDATE b24_ops SET attempts=attempts+1, last_error=? WHERE id=?", (error, op["id"]))

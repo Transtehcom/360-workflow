@@ -368,6 +368,9 @@ def text_keys(is_manager):
     return keys
 
 
+DONT_KNOW = "dk"  # ответ «Затрудняюсь ответить» на утверждение со шкалой: блок пройден, в расчёт не входит
+
+
 def check_answer(key, value, is_manager):
     """Проверяет ответ и возвращает значение для записи; None — ответ удалить. Иначе BadRequest."""
     if not isinstance(key, str):  # список или словарь вместо ключа сломал бы поиск по множеству ключей
@@ -381,6 +384,8 @@ def check_answer(key, value, is_manager):
             raise BadRequest("Оценка должна быть целым числом от 1 до 5")
         if isinstance(value, str):
             value = value.strip()
+            if value == DONT_KNOW:
+                return DONT_KNOW
             if not value.isdigit() or not value.isascii():
                 raise BadRequest("Оценка должна быть целым числом от 1 до 5")
             value = int(value)

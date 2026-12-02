@@ -36,6 +36,8 @@ class FakeTasks:
         self.fail = {}  # метод → сколько раз подряд упасть
         self.crash = {}  # метод → сколько раз подряд упасть чужой ошибкой (не B24Error)
         self.after_add = None  # вызывается после создания задачи: может удалить анкету или «потерять ответ»
+        self.projects = {}
+        self.lose_project_response = False
         self.next_id = 500
 
     def _call(self, method, *args):
@@ -50,17 +52,33 @@ class FakeTasks:
             self.crash[method] -= 1
             raise RuntimeError("https://portal.example/rest/1/secret/")
 
-    def find_task(self, responsible_id, title, created_at):
-        self._call("find_task", responsible_id, title, created_at)
+    def find_project(self, name, marker):
+        self._call("find_project", name, marker)
+        return self.projects.get((name, marker))
+
+    def add_project(self, name, marker):
+        self._call("add_project", name, marker)
+        project_id = len(self.projects) + 100
+        self.projects[(name, marker)] = project_id
+        if self.lose_project_response:
+            raise B24Error("ответ потерян")
+        return project_id
+
+    def find_task(self, responsible_id, title, created_at, project_id=None):
+        project = (project_id,) if project_id is not None else ()
+        self._call("find_task", responsible_id, title, created_at, *project)
         for task_id, t in self.tasks.items():
-            if t["responsible_id"] == responsible_id and t["title"] == title:
+            if t["responsible_id"] == responsible_id and t["title"] == title and t.get("project_id") == project_id:
                 return task_id
         return None
 
-    def add_task(self, responsible_id, title, description, deadline):
-        self._call("add_task", responsible_id, title, description, deadline)
+    def add_task(self, responsible_id, title, description, deadline, project_id=None):
+        project = (project_id,) if project_id is not None else ()
+        self._call("add_task", responsible_id, title, description, deadline, *project)
         self.next_id += 1
         self.tasks[self.next_id] = {"responsible_id": responsible_id, "title": title, "status": "open"}
+        if project_id is not None:
+            self.tasks[self.next_id]["project_id"] = project_id
         if self.after_add:
             self.after_add(self.next_id)
         return self.next_id
@@ -146,6 +164,45 @@ class QueueTest(unittest.TestCase):
 
     def open_ops(self):
         return self.con.execute("SELECT COUNT(*) FROM b24_ops WHERE done_at IS NULL").fetchone()[0]
+
+    def test_project_is_recovered_before_tasks_and_reused_for_later_respondents(self):
+        aid = asm.create_assessment(self.con, self.ivanov, False, self.deadline, self.nat,
+                                    [(self.petrov, "peer")], create_b24_project=True)
+        self.fake.lose_project_response = True
+        self.process()
+        self.assertEqual(len(self.fake.projects), 1)
+        self.assertEqual(len(self.fake.tasks), 1)  # задача прежней оценки продолжает обрабатываться
+        self.assertEqual(self.op("create")["attempts"], 0)
+        self.assertIn("ответ потерян", asm.get_assessment(self.con, aid)["b24_project"]["error"])
+        b24queue.retry_project(self.con, aid)
+        self.process()
+        asm.add_respondent(self.con, aid, self.ivanov, "self")
+        self.process()
+        self.assertEqual(self.methods().count("add_project"), 1)
+        self.assertEqual(asm.get_assessment(self.con, aid)["b24_project"]["id"], 100)
+        self.assertEqual([t.get("project_id") for t in self.fake.tasks.values()], [None, 100, 100])
+
+    def test_project_with_unlinked_respondents_and_cancelled_assessment(self):
+        aid = asm.create_assessment(self.con, self.ivanov, False, self.deadline, self.nat,
+                                    [(self.client, "client")], create_b24_project=True)
+        cancelled = asm.create_assessment(self.con, self.ivanov, False, self.deadline, self.nat,
+                                          [(self.petrov, "peer")], create_b24_project=True)
+        asm.cancel_assessment(self.con, cancelled)
+        self.process()
+        self.assertEqual(len(self.fake.projects), 1)
+        self.assertEqual(asm.get_assessment(self.con, aid)["b24_project"]["id"], 100)
+        self.assertEqual(len(self.fake.tasks), 1)
+
+    def test_cancelled_assessment_recovers_existing_project_after_lost_response(self):
+        aid = asm.create_assessment(self.con, self.ivanov, False, self.deadline, self.nat,
+                                    [(self.client, "client")], create_b24_project=True)
+        self.fake.lose_project_response = True
+        self.process()
+        b24queue.retry_project(self.con, aid)
+        asm.cancel_assessment(self.con, aid)
+        self.process()
+        self.assertEqual(self.methods().count("add_project"), 1)
+        self.assertEqual(asm.get_assessment(self.con, aid)["b24_project"], {"id": 100, "error": None})
 
     def test_fake_detects_call_under_lock(self):
         # проверка блокировки в FakeTasks действительно срабатывает на настоящей db_lock()
@@ -585,6 +642,35 @@ class B24TasksTest(unittest.TestCase):
             ("task.commentitem.add", {"TASKID": 43, "FIELDS": {"POST_MESSAGE": "Текст"}}),
         ])
 
+    def test_project_lookup_and_task_payload(self):
+        api = FakeBitrix24(users=[
+            {"PROJECT": "Y", "DESCRIPTION": "чужая метка", "ID": "10"},
+            {"PROJECT": "N", "DESCRIPTION": "метка оценки", "ID": "11"},
+            {"PROJECT": "Y", "DESCRIPTION": "метка оценки", "ID": "12"},
+        ], responses={
+            "sonet_group.create": {"result": "12"},
+            "tasks.task.add": {"result": {"task": {"id": "44"}}},
+            "tasks.task.list": {"result": {"tasks": [{"id": "44"}]}},
+        })
+        tasks = B24Tasks(api)
+        self.assertEqual(tasks.find_project("Оценка", "метка оценки"), 12)
+        self.assertEqual(tasks.add_project("Оценка", "метка оценки"), 12)
+        self.assertEqual(tasks.add_task(2, "Анкета", "Описание", "2026-11-30", 12), 44)
+        self.assertEqual(tasks.find_task(2, "Анкета", "2026-11-13T00:00:00", 12), 44)
+        calls = dict(api.calls)
+        self.assertEqual(calls["sonet_group.create"]["PROJECT"], "Y")
+        self.assertEqual(calls["sonet_group.create"]["VISIBLE"], "N")
+        self.assertEqual(calls["sonet_group.create"]["OPENED"], "N")
+        self.assertEqual(calls["tasks.task.add"]["fields"]["GROUP_ID"], 12)
+        self.assertEqual(calls["tasks.task.list"]["filter"]["GROUP_ID"], 12)
+
+    def test_project_creation_rejects_non_ids(self):
+        for value in (False, True, 0, -1, 2.5, "0"):
+            with self.subTest(value=value):
+                tasks = B24Tasks(FakeBitrix24(responses={"sonet_group.create": {"result": value}}))
+                with self.assertRaises(B24Error):
+                    tasks.add_project("Оценка", "метка")
+
     def test_bad_webhook_hidden_in_error(self):
         with self.assertRaises(B24Error) as cm:
             Bitrix24({"webhook": "no-scheme/abc"}).call("profile")
@@ -597,6 +683,24 @@ class B24TasksTest(unittest.TestCase):
         self.assertIsNone(t.find_task(12, "нет такой", "2026-10-26T09:30:00"))
         with self.assertRaises(B24Error):
             t.add_task(12, "Заголовок", "Описание", "2026-11-09")
+
+
+    def test_complete_treats_already_finished_task_as_closed(self):
+        class Refusing(FakeBitrix24):
+            def call(self, method, params=None):
+                super().call(method, params)
+                if method == "tasks.task.complete":
+                    raise B24Error("tasks.task.complete: HTTP 400 Действие не доступно")
+                return self.responses[method]
+
+        done = Refusing(responses={"tasks.task.get": {"result": {"task": {"status": "5"}}}})
+        B24Tasks(done).complete(1391)  # закрыта сотрудником вручную: не ошибка
+        self.assertEqual([c[0] for c in done.calls], ["tasks.task.complete", "tasks.task.get"])
+        gone = Refusing(responses={"tasks.task.get": {"result": []}})
+        B24Tasks(gone).complete(1391)  # задачу удалили: закрывать нечего
+        open_task = Refusing(responses={"tasks.task.get": {"result": {"task": {"status": "3"}}}})
+        with self.assertRaises(B24Error):
+            B24Tasks(open_task).complete(1391)  # не закрыта: ошибка остаётся
 
 
 if __name__ == "__main__":

@@ -33,7 +33,19 @@ BACKUP_CHECK_PERIOD = 3600  # секунд: раз в столько прове�
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/brand-field.js": ("brand-field.js", "application/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/logo-mark.svg": ("logo-mark.svg", "image/svg+xml"),
+    "/favicon.ico": ("favicon.ico", "image/x-icon"),
+    "/icon-180.png": ("icon-180.png", "image/png"),
+    "/fonts/montserrat-cyrillic-400-normal.woff2": ("fonts/montserrat-cyrillic-400-normal.woff2", "font/woff2"),
+    "/fonts/montserrat-cyrillic-600-normal.woff2": ("fonts/montserrat-cyrillic-600-normal.woff2", "font/woff2"),
+    "/fonts/montserrat-cyrillic-700-normal.woff2": ("fonts/montserrat-cyrillic-700-normal.woff2", "font/woff2"),
+    "/fonts/montserrat-latin-400-normal.woff2": ("fonts/montserrat-latin-400-normal.woff2", "font/woff2"),
+    "/fonts/montserrat-latin-600-normal.woff2": ("fonts/montserrat-latin-600-normal.woff2", "font/woff2"),
+    "/fonts/montserrat-latin-700-normal.woff2": ("fonts/montserrat-latin-700-normal.woff2", "font/woff2"),
+    "/fonts/oswald-cyrillic-600-normal.woff2": ("fonts/oswald-cyrillic-600-normal.woff2", "font/woff2"),
+    "/fonts/oswald-latin-600-normal.woff2": ("fonts/oswald-latin-600-normal.woff2", "font/woff2"),
 }
 
 Attachment = collections.namedtuple("Attachment", "name data")
@@ -58,6 +70,7 @@ ROUTES = [(m, re.compile("^" + p.replace("{id}", _ID) + "$"), h) for m, p, h in 
     ("POST", "/api/admin/assessments/{id}/deadline", "deadline_set"),
     ("POST", "/api/admin/assessments/{id}/finish", "assessment_finish"),
     ("POST", "/api/admin/assessments/{id}/cancel", "assessment_cancel"),
+    ("POST", "/api/admin/assessments/{id}/project/retry", "project_retry"),
     ("GET", "/api/admin/assessments/{id}/xlsx", "xlsx"),
     ("POST", "/api/admin/assignments/{id}/remove", "assignment_remove"),
     ("POST", "/api/admin/assignments/{id}/return", "assignment_return"),
@@ -391,12 +404,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadRequest("Оценивающий — пара «участник, роль»")
             respondents = [(r.get("user_id"), r.get("role")) for r in respondents]
         new_id = assessments.create_assessment(self.app.con, b.get("subject_id"), b.get("is_manager", False),
-                                               b.get("deadline"), me["id"], respondents)
+                                               b.get("deadline"), me["id"], respondents,
+                                               create_b24_project=self.app.tasks is not None)
         self.wake()
         return {"id": new_id}
 
     def h_assessment_get(self, me, q, b, assessment_id):
         return assessments.get_assessment(self.app.con, assessment_id)
+
+    def h_project_retry(self, me, q, b, assessment_id):
+        b24queue.retry_project(self.app.con, assessment_id)
+        self.wake()
+        return {"ok": True}
 
     def h_respondent_add(self, me, q, b, assessment_id):
         new_id = assessments.add_respondent(self.app.con, assessment_id, b.get("user_id"), b.get("role"))

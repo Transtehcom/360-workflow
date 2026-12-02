@@ -125,7 +125,7 @@ class AssessmentsTest(unittest.TestCase):
         answers = asm.get_assignment(self.con, self.a_peer, self.viewer(self.petrov))["answers"]
         self.assertNotIn("A1", answers)
         self.assertEqual(answers["c:A"], "пример")
-        self.assertEqual(asm.my_assignments(self.con, self.petrov)[0]["blocks_done"], 0)
+        self.assertEqual(asm.my_assignments(self.con, self.petrov)[0]["blocks_done"], 1)  # комментарий засчитывает блок
 
     def test_submit_requires_all_scores(self):
         self.fill(self.a_peer, self.petrov, ["A1", "A2", "A3", "A4", "A5"])
@@ -138,6 +138,19 @@ class AssessmentsTest(unittest.TestCase):
         self.assertEqual(asm.my_assignments(self.con, self.petrov), [])
         self.assertEqual(self.ops("complete"), [(self.a_peer, "complete", {})])
         self.assertEqual(asm.get_assessment(self.con, self.aid)["submitted"], 1)
+
+    def test_comment_counts_block_as_done(self):
+        self.fill(self.a_peer, self.petrov, ["A1", "A2", "A3", "A4", "A5"])
+        asm.save_answer(self.con, self.a_peer, self.petrov, "c:B", "   ")  # пробелы — не комментарий
+        self.assertEqual(asm.my_assignments(self.con, self.petrov)[0]["blocks_done"], 1)
+        asm.save_answer(self.con, self.a_peer, self.petrov, "c:B", "Хорошо сотрудничает")
+        self.assertEqual(asm.my_assignments(self.con, self.petrov)[0]["blocks_done"], 2)
+        with self.assertRaises(BadRequest) as cm:
+            asm.submit(self.con, self.a_peer, self.petrov)
+        self.assertIn("Не заполнены блоки: C", str(cm.exception))
+        for key in [b["key"] for b in asm.blocks_for(False)][2:]:
+            asm.save_answer(self.con, self.a_peer, self.petrov, "c:" + key, "Комментарий")
+        asm.submit(self.con, self.a_peer, self.petrov)
 
     def test_double_submit_and_late_save_conflict(self):
         self.fill(self.a_peer, self.petrov, score_keys(False))

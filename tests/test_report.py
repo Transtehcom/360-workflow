@@ -1,4 +1,6 @@
 import datetime as dt
+import io
+import zipfile
 import os
 import re
 import sys
@@ -11,7 +13,7 @@ from app import assessments as asm, users  # noqa: E402
 from app.common import connect, today  # noqa: E402
 from app.questionnaire import blocks_for, score_keys  # noqa: E402
 from app.report import build_report, report_columns  # noqa: E402
-from xlsx_read import read_cells  # noqa: E402
+from xlsx_read import NS, read_cells, read_xml  # noqa: E402
 
 AT = dt.datetime(2026, 10, 26, 9, 5)
 SUMMARY, OPEN_Q, COMMENTS = "Сводная таблица", "Открытые вопросы", "Комментарии"
@@ -60,7 +62,7 @@ class ReportTest(unittest.TestCase):
         return read_cells(build_report(self.con, assessment_id or self.aid, AT)[1])
 
     def test_sheet_names_and_order(self):
-        self.assertEqual(list(self.sheets()), [SUMMARY, OPEN_Q, COMMENTS])
+        self.assertEqual(list(self.sheets()), ["Диаграмма", SUMMARY, OPEN_Q, COMMENTS])
 
     def test_header_row(self):
         s = self.sheets()[SUMMARY]
@@ -85,11 +87,11 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(s["D5"], "4")
         self.assertEqual(s["E5"], "2")
         self.assertEqual(s["F5"], "3")
-        self.assertEqual(s["G5"], "=AVERAGE(E5:F5)")
-        self.assertEqual(s["H5"], "=D5-G5")
-        self.assertEqual(s["D4"], "=AVERAGE(D5:D9)")
-        self.assertEqual(s["G4"], "=AVERAGE(E4:F4)")
-        self.assertEqual(s["H4"], "=D4-G4")
+        self.assertEqual(s["G5"], '=IFERROR(AVERAGE(E5:F5),"")')
+        self.assertEqual(s["H5"], '=IF(COUNT(D5,G5)=2,D5-G5,"")')
+        self.assertEqual(s["D4"], '=IFERROR(AVERAGE(D5:D9),"")')
+        self.assertEqual(s["G4"], '=IFERROR(AVERAGE(E4:F4),"")')
+        self.assertEqual(s["H4"], '=IF(COUNT(D4,G4)=2,D4-G4,"")')
         indicators = [r for r in range(4, 200) if f"C{r}" in s]
         self.assertEqual(len(indicators), 50)
         in_h = [s[f"C{r}"] for r in indicators if s[f"B{r}"] == "Взаимодействие"]
@@ -112,9 +114,9 @@ class ReportTest(unittest.TestCase):
         s = self.sheets(aid)[SUMMARY]
         self.assertEqual(s["E3"], "Средняя оценка")
         self.assertEqual(s["F3"], "Разрыв (самооценка − средняя)")
-        self.assertEqual(s["E5"], "=D5")
-        self.assertEqual(s["F5"], "=D5-E5")
-        self.assertEqual(s["E4"], "=D4")
+        self.assertEqual(s["E5"], '=IF(COUNT(D5)=1,D5,"")')
+        self.assertEqual(s["F5"], '=IF(COUNT(D5,E5)=2,D5-E5,"")')
+        self.assertEqual(s["E4"], '=IF(COUNT(D4)=1,D4,"")')
 
     def test_without_self(self):
         aid = self.create(respondents=[(self.petrov, "peer"), (self.sidorova, "peer")])
@@ -122,13 +124,13 @@ class ReportTest(unittest.TestCase):
         s = self.sheets(aid)[SUMMARY]
         self.assertEqual(s["D3"], "Петров Иван\n(коллега)")
         self.assertEqual(s["E3"], "Средняя оценка")
-        self.assertEqual(s["E5"], "=AVERAGE(D5:D5)")
+        self.assertEqual(s["E5"], '=IFERROR(AVERAGE(D5:D5),"")')
         self.assertNotIn("F3", s)
 
     def test_nobody_submitted(self):
         aid = self.create(respondents=[(self.ivanov, "self"), (self.petrov, "peer")])
         sheets = self.sheets(aid)
-        self.assertEqual(list(sheets), [SUMMARY, OPEN_Q, COMMENTS])
+        self.assertEqual(list(sheets), ["Диаграмма", SUMMARY, OPEN_Q, COMMENTS])
         s = sheets[SUMMARY]
         self.assertEqual(s.get("D3", ""), "")
         self.assertNotIn("Средняя оценка", s.values())
@@ -140,15 +142,15 @@ class ReportTest(unittest.TestCase):
         sheets = self.sheets()
         o = sheets[OPEN_Q]
         self.assertEqual(o["B3"], "Открытая обратная связь")
-        self.assertEqual(o["C3"], "Иванов Пётр\n(самооценка)")
-        self.assertEqual(o["D3"], "Петров Иван\n(коллега)")
+        self.assertEqual(o["C3"], "Петров Иван\n(коллега)")
+        self.assertNotIn("D3", o)
         self.assertEqual(o["A4"], "1")
         self.assertTrue(o["B4"].startswith("Приведите пример"))
-        self.assertEqual(o["D4"], O1_TEXT)
-        self.assertNotIn("C4", o)
+        self.assertEqual(o["C4"], O1_TEXT)
+        self.assertNotIn("D4", o)
         self.assertNotIn("ЧЕРНОВИК", o.values())
         self.assertEqual(o["B11"], "Дополнительные комментарии")
-        self.assertEqual(o["D11"], "Спасибо за работу")
+        self.assertEqual(o["C11"], "Спасибо за работу")
         c = sheets[COMMENTS]
         self.assertEqual((c["B3"], c["C3"], c["D3"]), ("Компетенция", "ФИО (роль)", "Комментарий"))
         rows = {}
@@ -173,11 +175,66 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(s["B1"], f"Оценка 360: Иванов Пётр · срок {deadline} · заполнили 3 из 4 · "
                                   "выгружено 26.10.2026 09:05")
 
-    def test_no_empty_ranges_in_formulas(self):
-        for sheet in self.sheets().values():
-            for v in sheet.values():
-                if v.startswith("="):
-                    self.assertTrue(re.fullmatch(r"=([A-Z]+\d+|AVERAGE\([A-Z]+\d+:[A-Z]+\d+\)|[A-Z]+\d+-[A-Z]+\d+)", v), v)
+    def test_real_names_in_export_but_no_draft_respondent(self):
+        data = build_report(self.con, self.aid, AT)[1]
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            xml = "\n".join(z.read(n).decode("utf-8") for n in z.namelist())
+        for name in ("Петров Иван", "Сидорова Анна"):
+            self.assertIn(name, xml)
+        self.assertNotIn("Клиентов Кирилл", xml)
+        self.assertNotIn("Оценивающий 1", xml)
+
+    def test_chart_uses_competencies_and_all_raters(self):
+        data = build_report(self.con, self.aid, AT)[1]
+        cells = read_cells(data)["Диаграмма"]
+        self.assertEqual(cells["B4"], "Бизнес-мышление")
+        self.assertEqual(cells["C4"], "='Сводная таблица'!D4")
+        self.assertEqual(cells["F4"], "='Сводная таблица'!G4")
+        root = read_xml(data, "xl/charts/chart1.xml")
+        ns = {"c": "http://schemas.openxmlformats.org/drawingml/2006/chart"}
+        series = root.findall(".//c:radarChart/c:ser", ns)
+        self.assertEqual(series[1].find("c:tx/c:strRef/c:strCache/c:pt/c:v", ns).text, "Петров Иван\n(коллега)")
+        self.assertEqual(len(series), 4)  # self, two raters, average; no gap on a 1–5 chart
+        self.assertEqual(len(series[0].findall("c:cat/c:strRef/c:strCache/c:pt", ns)), 10)
+        self.assertEqual(series[-1].find("c:val/c:numRef/c:numCache/c:pt/c:v", ns).text, "2.5")
+        for tag in ("catAx", "valAx"):
+            visible = root.find(f".//c:{tag}/c:delete", ns)
+            self.assertIsNotNone(visible, "Excel requires explicit visible axes to show labels")
+            self.assertEqual(visible.get("val"), "0")
+
+    def test_manager_chart_includes_management_competence(self):
+        aid = self.create(is_manager=True, respondents=[(self.ivanov, "self")])
+        self.fill(self.ivanov, 4, assessment_id=aid, is_manager=True)
+        cells = self.sheets(aid)["Диаграмма"]
+        self.assertEqual(cells["B14"], "Управленческие качества")
+
+    def test_unknown_scores_have_blank_safe_totals_and_cache(self):
+        for uid in (self.petrov, self.sidorova):
+            self.con.execute("UPDATE answers SET value='dk' WHERE assignment_id=? AND key LIKE 'A%'",
+                             (self.assignment(uid),))
+        data = build_report(self.con, self.aid, AT)[1]
+        root = read_xml(data, "xl/worksheets/sheet2.xml")
+        cells = {c.get("r"): c for c in root.iter(NS + "c")}
+        self.assertEqual(cells["G4"].find(NS + "v").text or "", "")
+        self.assertEqual(cells["G4"].find(NS + "f").text, 'IFERROR(AVERAGE(E4:F4),"")')
+        self.assertEqual(cells["H4"].find(NS + "v").text or "", "")
+
+    def test_cached_totals_match_formula_inputs(self):
+        data = build_report(self.con, self.aid, AT)[1]
+        root = read_xml(data, "xl/worksheets/sheet2.xml")
+        cells = {c.get("r"): c for c in root.iter(NS + "c")}
+        for address, value in (("D4", "4"), ("G4", "2.5"), ("H4", "1.5")):
+            self.assertEqual(cells[address].find(NS + "v").text, value)
+
+    def test_only_self_unknown_does_not_turn_into_zero_on_recalculation(self):
+        aid = self.create(respondents=[(self.ivanov, "self")])
+        self.fill(self.ivanov, "dk", assessment_id=aid)
+        data = build_report(self.con, aid, AT)[1]
+        cells = read_cells(data)[SUMMARY]
+        self.assertEqual(cells["E5"], '=IF(COUNT(D5)=1,D5,"")')
+        root = read_xml(data, "xl/worksheets/sheet2.xml")
+        xml_cells = {c.get("r"): c for c in root.iter(NS + "c")}
+        self.assertEqual(xml_cells["E5"].find(NS + "v").text or "", "")
 
 
 if __name__ == "__main__":

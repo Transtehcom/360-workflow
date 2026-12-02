@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT
 CREATE TABLE IF NOT EXISTS assessments (id INTEGER PRIMARY KEY, subject_id INTEGER NOT NULL, is_manager INTEGER NOT NULL,
   deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', created_by INTEGER NOT NULL, created_at TEXT NOT NULL,
   closed_at TEXT);                                   -- status: active | finished | cancelled
+CREATE TABLE IF NOT EXISTS b24_projects (
+  assessment_id INTEGER PRIMARY KEY REFERENCES assessments(id),
+  name TEXT NOT NULL, marker TEXT NOT NULL UNIQUE, project_id INTEGER UNIQUE,
+  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+  creation_started INTEGER NOT NULL DEFAULT 0);
 -- AUTOINCREMENT: номер удалённой анкеты не достаётся новой — он стоит в названии задачи Битрикс24
 CREATE TABLE IF NOT EXISTS assignments (id INTEGER PRIMARY KEY AUTOINCREMENT, assessment_id INTEGER NOT NULL,
   user_id INTEGER NOT NULL, role TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft', sent_at TEXT NOT NULL,

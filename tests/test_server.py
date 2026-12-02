@@ -417,6 +417,19 @@ class AccessTest(ServerTestCase):
 
 
 class FlowTest(ServerTestCase):
+    def test_launch_with_bitrix_queues_project_and_admin_can_retry(self):
+        self.app.tasks = object()  # очередь остаётся остановленной, сетевых вызовов нет
+        admin = self.client("nat")
+        aid = self.create_assessment(admin)
+        path = f"/api/admin/assessments/{aid}"
+        self.assertEqual(admin.get(path)[1]["b24_project"], {"id": None, "error": None})
+        with self.app.lock:
+            self.con.execute("UPDATE b24_projects SET attempts=24, last_error='timeout' WHERE assessment_id=?", (aid,))
+            self.con.commit()
+        self.assertEqual(self.client("petrov").post(path + "/project/retry", {})[0], 403)
+        self.assertEqual(admin.post(path + "/project/retry", {})[0], 200)
+        self.assertEqual(admin.get(path)[1]["b24_project"], {"id": None, "error": None})
+
     def fill(self, c, assignment_id, is_manager=False):
         for key in score_keys(is_manager):
             self.assertEqual(c.post(f"/api/assignments/{assignment_id}/answer", {"key": key, "value": 4})[0], 200)

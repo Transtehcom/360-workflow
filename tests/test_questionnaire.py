@@ -63,6 +63,12 @@ class QuestionnaireTest(unittest.TestCase):
         self.assertEqual(text_keys(False), {"c:" + k for k in "ABCDEFGHIK"} | {"O%d" % i for i in range(1, 8)} | {"extra"})
         self.assertIn("c:M", text_keys(True))
 
+    def test_dont_know_answer(self):
+        self.assertEqual(check_answer("A1", "dk", False), "dk")
+        self.assertEqual(check_answer("A1", " dk ", False), "dk")
+        with self.assertRaises(BadRequest):
+            check_answer("A1", "dk2", False)
+
     def test_check_answer(self):
         self.assertEqual(check_answer("A1", 5, False), "5")
         self.assertEqual(check_answer("A1", "3", False), "3")

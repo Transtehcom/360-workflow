@@ -113,14 +113,17 @@ def _answers(con, assignment_id):
 
 
 def _missing_blocks(answers, is_manager):
-    """Блоки, в которых оценены не все утверждения, — по порядку анкеты."""
-    return [b["key"] for b in blocks_for(is_manager) if any(i["key"] not in answers for i in b["items"])]
+    """Блоки, не пройденные по порядку анкеты: оценены не все утверждения и нет комментария.
+    Написанный комментарий засчитывает блок пройденным."""
+    return [b["key"] for b in blocks_for(is_manager)
+            if any(i["key"] not in answers for i in b["items"]) and not str(answers.get("c:" + b["key"], "")).strip()]
 
 
-def create_assessment(con, subject_id, is_manager, deadline, created_by, respondents):
+def create_assessment(con, subject_id, is_manager, deadline, created_by, respondents, *, create_b24_project=False):
     is_manager, deadline = _flag(is_manager), _deadline(deadline)
     with _write(con):
-        if not _active_user(con, subject_id):
+        subject = _active_user(con, subject_id)
+        if not subject:
             raise BadRequest("Оцениваемый не найден или отключён")
         if not isinstance(respondents, (list, tuple)) or not respondents:
             raise BadRequest("Добавьте хотя бы одного оценивающего")
@@ -134,6 +137,8 @@ def create_assessment(con, subject_id, is_manager, deadline, created_by, respond
             seen.add(user_id)
         cur = con.execute("INSERT INTO assessments (subject_id, is_manager, deadline, created_by, created_at) "
                           "VALUES (?,?,?,?,?)", (subject_id, is_manager, deadline, created_by, now()))
+        if create_b24_project:
+            b24queue.enqueue_project(con, cur.lastrowid, subject["fio"])
         for user_id, role in respondents:
             _insert_assignment(con, cur.lastrowid, user_id, role)
         return cur.lastrowid
@@ -161,6 +166,7 @@ def get_assessment(con, assessment_id):
         raise NotFound("Оценка не найдена")
     result = _summary(r)
     result["is_manager"] = bool(r["is_manager"])
+    result["b24_project"] = b24queue.project_status(con, assessment_id)
     rows = con.execute("SELECT g.*, u.fio FROM assignments g JOIN users u ON u.id = g.user_id "
                        "WHERE g.assessment_id=?", (assessment_id,)).fetchall()
     rows.sort(key=lambda g: (ROLE_ORDER[g["role"]], g["fio"].casefold(), g["id"]))

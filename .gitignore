@@ -11,3 +11,6 @@ __pycache__/
 *.pyc
 python-download.zip
 config.json.before-install
+
+# Заполненные выгрузки содержат персональные ответы сотрудников.
+/Оценка 360 — *.xlsx

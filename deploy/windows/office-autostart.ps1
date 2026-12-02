@@ -1,9 +1,10 @@
 ﻿# Офисное приложение и обратный SSH-туннель. Запуск при входе пользователя Windows.
 param(
-    [string]$Vps = "2.26.103.191",
+    [string]$Vps = "212.80.7.109",
     [string]$TunnelUser = "kpitunnel",
     [int]$RemotePort = 18082,
-    [string]$Key = "$env:USERPROFILE\.ssh\kpi_tunnel_ed25519"
+    [string]$Key = "$env:USERPROFILE\.ssh\kpi_tunnel_ed25519",
+    [int]$RunningAppId = 0
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -55,8 +56,17 @@ try {
             -RedirectStandardError (Join-Path $root "data\tunnel.err.log") | Keep-Handle
     }
     Log "старт"
-    $appProcess = Start-App
-    Start-Sleep -Seconds 3
+    if ($RunningAppId) {
+        $running = Get-Process -Id $RunningAppId -ErrorAction Stop | Keep-Handle
+        $listener = Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort $port -OwningProcess $RunningAppId -ErrorAction Stop
+        if (!$listener -or $running.Path -ne (Join-Path $root "python\python.exe")) {
+            throw "Unexpected process for the office app"
+        }
+        $appProcess = $running
+    } else {
+        $appProcess = Start-App
+        Start-Sleep -Seconds 3
+    }
     $tunnelProcess = Start-Tunnel
     while ($true) {
         Start-Sleep -Seconds 15
@@ -66,7 +76,7 @@ try {
 } catch { Log "ошибка: $($_.Exception.Message)"; throw }
 finally {
     foreach ($ownedProcess in @($appProcess, $tunnelProcess)) {
-        if ($ownedProcess) { if (-not $ownedProcess.HasExited) { $ownedProcess.Kill() }; $ownedProcess.Dispose() }
+        if ($ownedProcess) { if ($ownedProcess.Id -ne $RunningAppId -and -not $ownedProcess.HasExited) { $ownedProcess.Kill() }; $ownedProcess.Dispose() }
     }
     $mutex.ReleaseMutex()
     $mutex.Dispose()

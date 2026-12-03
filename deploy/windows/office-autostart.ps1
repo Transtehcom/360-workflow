@@ -1,6 +1,6 @@
-﻿# Офисное приложение и обратный SSH-туннель. Запуск при входе пользователя Windows.
+﻿# Следит за локальным приложением. Обратный SSH-туннель включается только явным параметром -Vps.
 param(
-    [string]$Vps = "212.80.7.109",
+    [string]$Vps,
     [string]$TunnelUser = "kpitunnel",
     [int]$RemotePort = 18082,
     [string]$Key = "$env:USERPROFILE\.ssh\kpi_tunnel_ed25519",
@@ -24,8 +24,8 @@ $tunnelProcess = $null
 try {
     $cfg = Get-Content -LiteralPath (Join-Path $root "config.json") -Raw -Encoding UTF8 | ConvertFrom-Json
     $port = if ($cfg.server.port) { [int]$cfg.server.port } else { 8082 }
-    if ($cfg.server.host -ne "127.0.0.1") { throw "Для туннеля задайте server.host = 127.0.0.1" }
-    if (-not (Test-Path -LiteralPath $Key)) { throw "Нет SSH-ключа $Key. Настройте туннель по README." }
+    if ($Vps -and $cfg.server.host -ne "127.0.0.1") { throw "Для туннеля задайте server.host = 127.0.0.1" }
+    if ($Vps -and -not (Test-Path -LiteralPath $Key)) { throw "Нет SSH-ключа $Key. Настройте туннель по README." }
     $ssh = Join-Path $env:SystemRoot "System32\OpenSSH\ssh.exe"
     $py = Join-Path $root "python\python.exe"
     $pyPrefix = @()
@@ -67,11 +67,11 @@ try {
         $appProcess = Start-App
         Start-Sleep -Seconds 3
     }
-    $tunnelProcess = Start-Tunnel
+    if ($Vps) { $tunnelProcess = Start-Tunnel }
     while ($true) {
         Start-Sleep -Seconds 15
         if ($appProcess.HasExited) { Log "приложение остановилось (код $($appProcess.ExitCode)), перезапуск"; $appProcess.Dispose(); $appProcess = Start-App }
-        if ($tunnelProcess.HasExited) { Log "туннель закрылся (код $($tunnelProcess.ExitCode)), переподключение"; $tunnelProcess.Dispose(); $tunnelProcess = Start-Tunnel }
+        if ($Vps -and $tunnelProcess.HasExited) { Log "туннель закрылся (код $($tunnelProcess.ExitCode)), переподключение"; $tunnelProcess.Dispose(); $tunnelProcess = Start-Tunnel }
     }
 } catch { Log "ошибка: $($_.Exception.Message)"; throw }
 finally {

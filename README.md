@@ -60,9 +60,11 @@ python manage.py check
 
 ## Офисный ПК и публикация через офисный шлюз
 
-При входе пользователя в Windows скрипт `deploy/windows/office-autostart.ps1` запускает локальный сервис и следит за процессом. Настройки приложения для HTTPS через офисный шлюз — `server.host=127.0.0.1`, `server.port=8082`, `server.public_url=https://360.transtehcom.ru:8443`, `server.secure_cookie=true`, `server.trust_proxy=true`.
+Участники открывают [Оценку 360](https://360.transtehcom.ru/) без указания порта. При входе пользователя в Windows скрипт `deploy/windows/office-autostart.ps1` запускает локальный сервис и следит за процессом. Настройки приложения для HTTPS через офисный шлюз — `server.host=127.0.0.1`, `server.port=8082`, `server.public_url=https://360.transtehcom.ru`, `server.secure_cookie=true`, `server.trust_proxy=true`.
 
-HTTPS принимает Caddy на том же ПК. Настройка сертификата, шлюза и DNS описана в разделе «Публикация через офисный IP» в README дашборда.
+Внешний Nginx принимает HTTPS на порту 443 и должен передавать запросы в Caddy на офисном ПК по HTTPS на порт `8443`. В заголовке `Host` и в TLS SNI укажите `360.transtehcom.ru`. Caddy передаёт запросы приложению на `127.0.0.1:8082`. В офисной сети Caddy также принимает прямые HTTPS-запросы на порт 443. Внутренний порт 8443 в ссылки для участников не добавляйте.
+
+При переходе на новый адрес измените `server.public_url` в рабочем `config.json` и перезапустите приложение. Новое значение попадёт в описания будущих задач Битрикс24. Уже созданные задачи сохранят прежние ссылки.
 
 ### Архивная схема через VPS
 
@@ -128,7 +130,7 @@ sudo git clone https://github.com/Transtehcom/360-workflow.git /opt/360-workflow
 
 ```bash
 cd /opt/360-workflow
-sudo bash deploy/install.sh 360.transtehcom.ru 8443
+sudo bash deploy/install.sh 360.transtehcom.ru
 sudo -u s360 python3 manage.py create-admin nat
 ```
 

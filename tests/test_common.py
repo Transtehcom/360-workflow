@@ -63,7 +63,7 @@ class CommonTest(unittest.TestCase):
         with open(os.path.join(ROOT, "config.example.json"), encoding="utf-8") as f:
             cfg = json.load(f)
         self.assertEqual(cfg["server"]["port"], 8082)
-        self.assertEqual(cfg["server"]["public_url"], "https://360.transtehcom.ru:8443")
+        self.assertEqual(cfg["server"]["public_url"], "https://360.transtehcom.ru")
         self.assertEqual(cfg["reminder_days"], [7, 12])
         self.assertEqual(cfg["default_deadline_days"], 14)
         self.assertEqual(cfg["bitrix24"]["webhook"], "")

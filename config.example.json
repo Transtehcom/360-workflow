@@ -6,8 +6,8 @@
   "server": {
     "host": "127.0.0.1",
     "port": 8082,
-    "_public_url_comment": "Адрес, по которому участники открывают приложение. Он попадает в задачи и комментарии Битрикс24 как ссылка на анкету.",
-    "public_url": "https://360.transtehcom.ru:8443",
+    "_public_url_comment": "Адрес анкеты для участников. Приложение добавляет его в описание новых задач Битрикс24.",
+    "public_url": "https://360.transtehcom.ru",
     "_secure_cookie_comment": "true — если приложение открывают по HTTPS через обратный прокси",
     "secure_cookie": false,
     "_trust_proxy_comment": "true — приложение стоит за обратным прокси на этом же сервере (Caddy): адрес клиента берётся из X-Forwarded-For",

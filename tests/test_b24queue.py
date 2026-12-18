@@ -14,7 +14,7 @@ from app.bitrix24 import B24Error, B24Tasks, Bitrix24  # noqa: E402
 from app.common import connect, db_lock, today  # noqa: E402
 from app.questionnaire import score_keys  # noqa: E402
 
-PUBLIC_URL = "https://360.transtehcom.ru:8443"
+PUBLIC_URL = "https://360.transtehcom.ru"
 
 
 def day(offset):
